@@ -1,162 +1,177 @@
 /**
- * Twactics Village Notes Backup v1.0.0
- * Run in the browser console on Map > See Village Notes (screen=notes).
- * Read-only: GET requests to explicit notes pagination links only.
- * Exports a local JSON file containing offline HTML and text for every collected page.
- * No uploads, deletion, or restore actions. Verify the backup before deleting notes.
+ * Twactics Village Notes Backup v1.1.0
+ * Run on the unfiltered personal Village Notes screen (Own notes).
+ * Read-only. No form submission, note edits, deletion or external uploads.
+ * Original BBCode is preserved exactly as provided in data-note-bb.
+ * Explicit same-origin pagination links are followed sequentially.
+ * For JS-only pagination, open the next page manually and run again in the
+ * same tab; exports accumulate in sessionStorage until the tab is closed.
+ * Verify the final count against the game's own notes before deleting anything.
  */
 (async function () {
     "use strict";
-    const start = new URL(location.href);
-    if (start.searchParams.get("screen") !== "notes" || !window.game_data?.player) {
-        alert("Open Map > See Village Notes and run this script there.");
-        return;
+    const url = new URL(location.href);
+    const gd = window.game_data;
+    if (url.searchParams.get("screen") !== "notes" || !gd?.player?.id) {
+        alert("Open Map > See Village Notes > Own notes first."); return;
     }
-    const key = "__twacticsNotesBackup";
-    if (window[key]) { console.warn("A backup is already running."); return; }
-    window[key] = true;
-    const queue = [], seen = new Set(), pages = [], errors = [], warnings = new Set();
-    const villageIds = new Set();
+    const lock = "__twacticsNotesBackupRunning";
+    if (window[lock]) { console.warn("Backup already running."); return; }
+    window[lock] = true;
+    const storageKey = "twactics-notes-backup-v1.1:" + location.hostname + ":" + gd.player.id;
+    const records = new Map(), visited = new Set(), queue = [], errors = [];
+    let storageOK = true, pagesRead = 0, linksFound = 0, partialRows = 0;
     const pageKeys = ["page", "p", "offset", "start"];
-    const safeKeys = new Set(["screen", "village", "mode", "t", "group", "order", "dir", "sort", ...pageKeys]);
+    const safeKeys = new Set(["screen", "village", "mode", "search", "player", "t", "order", "dir", "sort", ...pageKeys]);
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const normalize = href => {
-        let u;
-        try { u = new URL(href, start); } catch { return null; }
-        if (u.origin !== start.origin || u.pathname !== start.pathname ||
-            u.searchParams.get("screen") !== "notes") return null;
-        if ([...u.searchParams.keys()].some(k => !safeKeys.has(k))) return null;
-        for (const k of ["village", "mode", "t", "group", "order", "dir", "sort"]) {
-            if (u.searchParams.get(k) !== start.searchParams.get(k)) return null;
-        }
-        u.hash = "";
-        u.searchParams.sort();
-        return u.href;
+    const text = el => el?.textContent.trim() || "";
+    const idFromLink = el => {
+        if (!el) return null;
+        const id = new URL(el.getAttribute("href"), url).searchParams.get("id");
+        return /^\d+$/.test(id || "") ? id : null;
     };
-    const enqueue = href => {
-        const url = normalize(href);
-        if (!url || seen.has(url)) return;
-        seen.add(url);
-        queue.push(url);
-    };
-    const pagination = (root, base) => {
-        for (const a of root.querySelectorAll("a[href], option[value]")) {
-            const href = a.getAttribute("href") || a.getAttribute("value");
-            if (!href) continue;
-            let u;
-            try { u = new URL(href, base); } catch { continue; }
-            if (u.searchParams.get("screen") === "notes" &&
-                pageKeys.some(k => u.searchParams.has(k))) {
-                if (normalize(u.href)) enqueue(u.href);
-                else warnings.add("A notes pagination link was skipped because its parameters differ from the current view.");
-            }
-        }
-        for (const el of root.querySelectorAll("select, [onclick], a[href='#']")) {
-            if (el.closest(".paged-nav, .pagination, .page-nav") ||
-                /^(page|p|offset|start)$/i.test(el.name || "")) {
-                if (el.tagName !== "SELECT" || [...el.options].some(o => !normalize(o.value))) {
-                    warnings.add("A pagination control may require manual navigation. Verify that every page is included.");
-                }
-            }
-        }
-    };
-    function collect(doc, url) {
-        const root = doc.querySelector("#content_value");
-        if (!root || /login\.php/.test(url)) throw new Error("Notes page content not found.");
-        pagination(root, url);
-        const clone = root.cloneNode(true);
-        // Keep note editor text (including unsaved text on the current page).
-        const originalFields = [...root.querySelectorAll("textarea")];
-        [...clone.querySelectorAll("textarea")].forEach((el, i) => {
-            const pre = doc.createElement("pre");
-            pre.textContent = originalFields[i]?.value ?? el.textContent;
-            el.replaceWith(pre);
+    function formFor(doc) {
+        const form = [...doc.querySelectorAll("form[action]")].find(f => {
+            const a = new URL(f.getAttribute("action"), url);
+            return a.origin === url.origin && a.searchParams.get("screen") === "notes" &&
+                a.searchParams.get("action") === "delete_notes";
         });
-        // Preserve note content while removing scripts, form actions, and credentials.
-        clone.querySelectorAll("script, style, iframe, object, embed, link, meta, input, button, select").forEach(el => el.remove());
-        clone.querySelectorAll("form").forEach(el => el.replaceWith(...el.childNodes));
-        for (const el of clone.querySelectorAll("*")) {
-            for (const attr of [...el.attributes]) {
-                if (/^on/i.test(attr.name) || /^(src|srcset|href|action|formaction|style|data-.*)$/i.test(attr.name)) {
-                    // Preserve village ID as inert metadata, not a clickable URL.
-                    if (attr.name === "href") {
-                        try {
-                            const u = new URL(attr.value, start);
-                            if (u.origin === start.origin && u.searchParams.get("screen") === "info_village") {
-                                const id = u.searchParams.get("id");
-                                if (/^\d+$/.test(id || "")) {
-                                    el.setAttribute("data-village-id", id);
-                                    villageIds.add(id);
-                                }
-                            }
-                        } catch {}
-                    }
-                    el.removeAttribute(attr.name);
-                }
-            }
-            if (el.tagName === "IMG") {
-                const alt = el.getAttribute("alt") || el.getAttribute("title") || "";
-                el.replaceWith(doc.createTextNode(alt));
-            }
+        if (!form) throw new Error("Personal notes table not found.");
+        const a = new URL(form.getAttribute("action"), url);
+        if (a.searchParams.get("mode") !== "own" || (a.searchParams.get("search") || "").trim() ||
+            !["", "0"].includes(a.searchParams.get("player") || "")) {
+            throw new Error("Select Own notes and clear all search/player filters before exporting.");
         }
-        // Capture every displayed row rather than relying on unverified note selectors.
-        const rows = [...clone.querySelectorAll("tr")].filter(row => !row.querySelector("tr")).map(row => ({
-            villageIds: [...new Set([...row.querySelectorAll("[data-village-id]")].map(el => el.getAttribute("data-village-id")))],
-            cells: [...row.cells].map(cell => ({ text: cell.textContent.trim(), html: cell.innerHTML }))
-        }));
-        pages.push({
-            page: Object.fromEntries([...new URL(url).searchParams].filter(([k]) => pageKeys.includes(k))),
-            text: clone.textContent.trim(),
-            html: clone.innerHTML,
-            rows
-        });
+        return form;
     }
-    try {
-        const initial = normalize(start.href);
-        if (!initial) throw new Error("Unsupported notes URL; open the standard See Village Notes page.");
-        seen.add(initial);
-        collect(document, initial);
-        while (queue.length) {
-            if (pages.length >= 500) { warnings.add("Page safety limit reached; backup may be incomplete."); break; }
-            const url = queue.shift();
-            try {
-                await sleep(500);
-                const res = await fetch(url, {method: "GET", credentials: "same-origin", cache: "no-store"});
-                if (!res.ok || !normalize(res.url)) throw new Error("Unexpected HTTP response: " + res.status);
-                const doc = new DOMParser().parseFromString(await res.text(), "text/html");
-                collect(doc, res.url);
-                console.info("[Notes Backup] Pages collected:", pages.length, "Pending:", queue.length);
-            } catch (e) {
-                errors.push({page: Object.fromEntries([...new URL(url).searchParams].filter(([k]) => pageKeys.includes(k))), error: String(e)});
+    function safePage(href, base) {
+        let u;
+        try { u = new URL(href, base); } catch { return null; }
+        if (u.origin !== url.origin || u.pathname !== url.pathname ||
+            u.searchParams.get("screen") !== "notes" ||
+            [...u.searchParams.keys()].some(k => !safeKeys.has(k)) ||
+            !pageKeys.some(k => /^\d+$/.test(u.searchParams.get(k) || ""))) return null;
+        if ((u.searchParams.get("mode") || "own") !== "own" ||
+            (u.searchParams.get("search") || "").trim() ||
+            !["", "0"].includes(u.searchParams.get("player") || "") ||
+            u.searchParams.get("village") !== url.searchParams.get("village") ||
+            u.searchParams.get("t") !== url.searchParams.get("t")) return null;
+        for (const k of ["order", "dir", "sort"]) {
+            if (u.searchParams.get(k) !== url.searchParams.get(k)) return null;
+        }
+        u.hash = ""; u.searchParams.sort();
+        return u.href;
+    }
+    function discover(doc, base) {
+        for (const el of doc.querySelectorAll("a[href], option[value]")) {
+            const href = el.getAttribute("href") || el.getAttribute("value");
+            if (!href) continue;
+            const candidate = safePage(href, base);
+            if (candidate && !visited.has(candidate)) {
+                visited.add(candidate); queue.push(candidate); linksFound++;
             }
         }
-        if (!villageIds.size) warnings.add("No explicit village IDs were identified. Inspect the exported page text and HTML manually.");
-        if (start.searchParams.has("group") || start.searchParams.has("mode")) warnings.add("Current view may be filtered. Select the all-notes view before export.");
+    }
+    function collect(doc, base) {
+        const form = formFor(doc);
+        const boxes = [...form.querySelectorAll('input[name="note_village[]"]')];
+        if (!boxes.length) throw new Error("No note rows found on this page.");
+        for (const box of boxes) {
+            const row = box.closest("tr");
+            const villageId = box.value;
+            const anchor = row?.querySelector(".village_anchor[data-id]");
+            const bodies = [...(row?.querySelectorAll(".village-note-body") || [])];
+            if (!/^\d+$/.test(villageId) || !anchor || anchor.getAttribute("data-id") !== villageId ||
+                !bodies.length || bodies.some(b => !b.hasAttribute("data-note-bb"))) {
+                errors.push("Missing original note or village metadata for village ID " + villageId);
+                partialRows++; continue;
+            }
+            const villageLabel = text(anchor.querySelector("a[href]"));
+            const coord = villageLabel.match(/\((\d{1,3}\|\d{1,3})\)/);
+            const playerLink = row.cells[1]?.querySelector("a[href]");
+            const tribeLink = row.cells[2]?.querySelector("a[href]");
+            const entry = {
+                villageId,
+                villageName: villageLabel.replace(/\s*\(\d{1,3}\|\d{1,3}\)\s*K\d+\s*$/, ""),
+                coordinates: coord?.[1] || null,
+                villageLabel,
+                owner: text(row.cells[1]),
+                ownerId: idFromLink(playerLink),
+                tribe: text(row.cells[2]),
+                tribeId: idFromLink(tribeLink),
+                notes: bodies.map(body => ({
+                    dateDisplayed: text(body.closest(".village-note")?.querySelector(".village-note-time")),
+                    bbcode: body.getAttribute("data-note-bb"),
+                    renderedText: text(body)
+                }))
+            };
+            const old = records.get(villageId);
+            if (old && JSON.stringify(old.notes) !== JSON.stringify(entry.notes)) {
+                errors.push("Note changed between captures for village ID " + villageId + "; previous version retained in history.");
+                entry.previousVersions = [...(old.previousVersions || []), old.notes];
+            } else if (old?.previousVersions) entry.previousVersions = old.previousVersions;
+            records.set(villageId, entry);
+        }
+        pagesRead++;
+        discover(doc, base);
+        console.info("[Notes Backup] Pages this run:", pagesRead, "| Unique villages:", records.size);
+    }
+    function download() {
         const data = {
-            format: "twactics-village-notes-backup-v1",
+            format: "twactics-village-notes-backup-v1.1",
             exportedAt: new Date().toISOString(),
             world: location.hostname,
-            player: {id: game_data.player.id, name: game_data.player.name},
-            pageCount: pages.length,
-            uniqueLinkedVillageCount: villageIds.size,
-            completeness: "UNVERIFIED — compare against the in-game list before deleting anything",
-            warnings: [...warnings],
+            player: {id: gd.player.id, name: gd.player.name},
+            uniqueVillageCount: records.size,
+            noteCount: [...records.values()].reduce((n, r) => n + r.notes.length, 0),
+            pagesReadThisRun: pagesRead,
+            paginationLinksFound: linksFound,
+            skippedRowsThisRun: partialRows,
+            completeness: "UNVERIFIED: compare with total personal notes in game before deletion.",
             errors,
-            pages
+            villages: [...records.values()]
         };
-        const blob = new Blob([JSON.stringify(data, null, 2)], {type: "application/json;charset=utf-8"});
+        const blob = new Blob([JSON.stringify(data, null, 2)], {type:"application/json;charset=utf-8"});
         const objectUrl = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = objectUrl;
-        a.download = "twactics-notes-" + location.hostname.split(".")[0] + "-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        a.download = "twactics-notes-" + location.hostname.split(".")[0] + "-" + records.size +
+            "-villages-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+        document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
-        console.log("[Notes Backup]", {pages: pages.length, uniqueLinkedVillages: villageIds.size, warnings: [...warnings], errors});
-        alert("Backup downloaded: " + pages.length + " page(s), " + villageIds.size + " unique linked villages.\n\nCompleteness is not verified. Open the JSON file and check every notes page before deleting anything." + (errors.length || warnings.size ? "\nSee console for warnings/errors." : ""));
+        console.log("[Notes Backup] Export summary:", {villages: data.uniqueVillageCount, notes: data.noteCount,
+            pagesRead, linksFound, partialRows, errors, sessionSaved: storageOK});
+        alert("Exported " + data.noteCount + " notes across " + records.size + " villages.\n" +
+            (linksFound ? "Followed available pagination links.\n" : "No supported pagination links found. If more pages exist, open them manually and rerun in this same tab.\n") +
+            (storageOK ? "Manual page captures accumulate in this tab.\n" : "Session storage failed; keep each downloaded file separately.\n") +
+            (errors.length ? "Warnings/errors: " + errors.length + ". Check console.\n" : "") +
+            "Verify the final count and file contents before deleting notes.");
+    }
+    try {
+        formFor(document);
+        try {
+            const saved = JSON.parse(sessionStorage.getItem(storageKey) || "[]");
+            for (const entry of saved) records.set(entry.villageId, entry);
+        } catch { storageOK = false; }
+        const current = safePage(url.href, url.href);
+        if (current) visited.add(current);
+        collect(document, url.href);
+        while (queue.length) {
+            if (pagesRead >= 500) { errors.push("Page limit reached."); break; }
+            const next = queue.shift();
+            try {
+                await sleep(600);
+                const res = await fetch(next, {method:"GET", credentials:"same-origin", cache:"no-store", redirect:"error"});
+                if (!res.ok) throw new Error("HTTP " + res.status);
+                collect(new DOMParser().parseFromString(await res.text(), "text/html"), next);
+            } catch (e) { errors.push("Page fetch failed: " + String(e)); }
+        }
+        try { sessionStorage.setItem(storageKey, JSON.stringify([...records.values()])); }
+        catch { storageOK = false; }
+        if (!records.size) throw new Error("No complete notes could be extracted.");
+        download();
     } catch (e) {
         console.error("[Notes Backup]", e);
-        alert("Backup failed: " + e.message + ". Do not delete your notes.");
-    } finally { delete window[key]; }
+        alert("Backup failed: " + e.message + ". Do not delete notes.");
+    } finally { delete window[lock]; }
 })();
