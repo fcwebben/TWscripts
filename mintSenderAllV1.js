@@ -99,7 +99,7 @@
     'use strict';
 
     const SCRIPT_NAME = 'Twactics Smart Mint Resource Sender';
-    const SCRIPT_VERSION = '2.0.0-beta.1';
+    const SCRIPT_VERSION = '2.0.0-beta.2';
     const SCRIPT_ID = 'twactics-smart-resource-sender';
     const STYLE_ID = 'twactics-smart-resource-sender-style';
     const DATA_VERSION = 5;
@@ -357,7 +357,7 @@
         return scheduled;
     }
 
-    const platformDiagnostics = { production: 'Not loaded', incoming: 'Not loaded', network: 'Not tested' };
+    const platformDiagnostics = { production: 'Not loaded', incoming: 'Not loaded', network: 'Not tested', groups: new Map(), planning: [] };
     function compactUi() {
         return !!document.querySelector('#mobileHeader') || window.innerWidth <= 760;
     }
@@ -370,7 +370,9 @@
             'DOMParser: ' + (typeof DOMParser !== 'undefined'),
             'Network: ' + platformDiagnostics.network,
             'Production: ' + platformDiagnostics.production,
-            'Incoming: ' + platformDiagnostics.incoming
+            'Incoming: ' + platformDiagnostics.incoming,
+            ...platformDiagnostics.groups.values(),
+            ...platformDiagnostics.planning
         ].join('\n');
     }
     async function fetchText(url, label) {
@@ -709,7 +711,7 @@
                         parsed = {id, name:cleanText(node.textContent), ...xy, url:node.querySelector('a')?.href || '#',
                             wood:parseNumber(resources[0][0].textContent),stone:parseNumber(resources[1][0].textContent),
                             iron:parseNumber(resources[2][0].textContent),warehouse,availableMerchants:available,
-                            totalMerchants:total,sourceGroupId:groupId};
+                            totalMerchants:total,sourceGroupId:groupId,rawMerchantText:market.map(link=>cleanText(link.textContent)).join(' | ')};
                         break;
                     }
                 }
@@ -722,6 +724,43 @@
         return [...found.values()];
     }
 
+    function recordProductionDiagnostics(list, groupId, layout) {
+        const sample = list.slice(0, 8).map(v =>
+            v.coord + ' W=' + v.wood + ' C=' + v.stone + ' I=' + v.iron +
+            ' WH=' + v.warehouse + ' M=' + v.availableMerchants + '/' + (v.totalMerchants ?? '?') +
+            (v.rawMerchantText !== undefined ? ' [market text: ' + v.rawMerchantText + ']' : '')
+        );
+        platformDiagnostics.groups.set(String(groupId), [
+            'Group ' + (groupId || '(default)') + ' [' + layout + ']: ' + list.length + ' villages',
+            'Merchants > 0: ' + list.filter(v => v.availableMerchants > 0).length,
+            'Total available merchants: ' + list.reduce((sum,v)=>sum+v.availableMerchants,0),
+            ...sample
+        ].join('\n'));
+        updateDiagnostics();
+    }
+    function recordPlanningDiagnostics(list, target, cfg) {
+        const counts = {target:0, noMerchants:0, distance:0, belowMinimum:0, eligibleDirect:0};
+        const samples = [];
+        for (const v of list) {
+            let reason;
+            const amount = totalResources(calculateDirectShipment(v,cfg));
+            if (String(v.id) === String(target.id)) reason='target';
+            else if (!(v.availableMerchants > 0)) reason='noMerchants';
+            else if (!cfg.relayEnabled && cfg.maxDistance > 0 && distance(v,target)>cfg.maxDistance+1e-9) reason='distance';
+            else if (amount < MIN_TRANSFER_TOTAL) reason='belowMinimum';
+            else reason='eligibleDirect';
+            counts[reason]++;
+            if (samples.length < 8) samples.push(v.coord + ': ' + reason + ', direct=' + amount);
+        }
+        platformDiagnostics.planning.push([
+            'Target ' + target.coord + ' | villages=' + list.length,
+            'Keep WH=' + cfg.keepWhPct + '% | relays=' + cfg.relayEnabled + ' | packs=' + cfg.respacksOptimizer + ' | max distance=' + cfg.maxDistance,
+            'Excluded: target=' + counts.target + ', no merchants=' + counts.noMerchants + ', distance=' + counts.distance + ', direct below minimum=' + counts.belowMinimum,
+            'Eligible for direct: ' + counts.eligibleDirect,
+            ...samples
+        ].join('\n'));
+        updateDiagnostics();
+    }
     async function loadVillageData(groupId) {
         const selectedGroupId = groupId === undefined || groupId === null ? getCurrentGroupId() : String(groupId);
         const html = await fetchText(buildOverviewUrl(selectedGroupId), 'Production overview' + (selectedGroupId ? ' group ' + selectedGroupId : ''));
@@ -731,7 +770,7 @@
         if (doc.querySelector('.mheader.ressources, .res.mwood, .warn_90.mwood, .warn.mwood')) {
             platformDiagnostics.production = 'Mobile HTML detected'; updateDiagnostics();
             const result = parseMobileProduction(doc, selectedGroupId);
-            platformDiagnostics.production = 'Mobile: ' + result.length + ' villages'; updateDiagnostics();
+            platformDiagnostics.production = 'Mobile: ' + result.length + ' villages'; recordProductionDiagnostics(result, selectedGroupId, 'mobile');
             return result;
         }
 
@@ -785,7 +824,7 @@
         }
 
         if (!parsed.length) throw new Error('Village rows were found, but resource/warehouse/merchant data could not be parsed.');
-        platformDiagnostics.production = 'Desktop: ' + parsed.length + ' villages'; updateDiagnostics();
+        platformDiagnostics.production = 'Desktop: ' + parsed.length + ' villages'; recordProductionDiagnostics(parsed, selectedGroupId, 'desktop');
         return parsed;
     }
 
@@ -1788,6 +1827,7 @@
     // Mint villages intentionally remain excluded from receiver pack limits.
 
     function buildPlan(sourceVillages, finalTarget, cfg) {
+        recordPlanningDiagnostics(sourceVillages, finalTarget, cfg);
         const state = sourceVillages.map(cloneVillage);
         const transfers = [];
         const threshold = cfg.triggerPct / 100;
@@ -3205,6 +3245,7 @@
             if (buildButton) buildButton.disabled = true;
             settings = getSettingsFromUi();
             settings = saveSettings(settings);
+            platformDiagnostics.planning = [];
             const buildingSignature = getPlanningSettingsSignature(settings);
             planSettingsSignature = null;
             plan = [];
@@ -3217,6 +3258,10 @@
                 multiMintTargets = [];
                 multiMintVillageSets = new Map();
                 multiMintOverlapSkips = [];
+                if (compactUi()) {
+                    setStatus('Refreshing mobile production data...', 'warn');
+                    villages = await loadVillageData();
+                }
 
                 if (settings.relayEnabled || settings.respacksOptimizer) {
                     setStatus('Loading existing incoming transports for safe planning...', 'warn');
@@ -3648,7 +3693,7 @@
         `;
 
         if (!plan.length) {
-            output.innerHTML = html + '<div class="twsr-empty">No requestable resources were found with the current settings and merchant availability.</div>';
+            output.innerHTML = html + '<div class="twsr-empty">No requestable resources were found with the current settings and merchant availability.</div>' + '<details open class="twsr-panel"><summary>Why is the plan empty?</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">' + escapeHtml([...platformDiagnostics.groups.values(), ...platformDiagnostics.planning].join('\n\n')) + '</pre></details>';
             return;
         }
 
